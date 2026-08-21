@@ -1,29 +1,26 @@
-from fastapi import FastAPI, UploadFile
+from fastapi import FastAPI, UploadFile, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
-import shutil
 import os
-import json
-from pypdf import PdfReader
-from docx import Document
-from dotenv import load_dotenv
-from pymongo import MongoClient
+from datetime import datetime, timezone
 import google.generativeai as genai
-from passlib.context import CryptContext
-from jose import jwt, JWTError
-from datetime import datetime, timedelta
-from pydantic import BaseModel
+from dotenv import load_dotenv
+
+from db import analyses_collection
+from document_utils import (
+    is_allowed_extension,
+    get_extension,
+    extract_text,
+    UnreadableFileError,
+    UPLOAD_DIR,
+    MAX_FILE_SIZE_BYTES,
+)
+from ai_service import run_analysis
+import auth
+from auth import require_role
+import test_routes
 
 load_dotenv()
 genai.configure(api_key=os.getenv("GEMINI_API_KEY"))
-
-mongo_client = MongoClient(os.getenv("MONGODB_URI"))
-db = mongo_client["ai_dev_assistant"]
-analyses_collection = db["analyses"]
-users_collection = db["users"]
-
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
-JWT_SECRET = os.getenv("JWT_SECRET_KEY")
-JWT_ALGORITHM = "HS256"
 
 app = FastAPI()
 
@@ -34,84 +31,68 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-class RegisterRequest(BaseModel):
-    email: str
-    password: str
-    role: str = "developer"
+# Auth routes (/register, /login) live in auth.py
+app.include_router(auth.router)
 
-class LoginRequest(BaseModel):
-    email: str
-    password: str
+# M2 routes (/generate-tests, /test-suites) live in test_routes.py
+app.include_router(test_routes.router)
+
 
 @app.get("/")
 def read_root():
     return {"message": "Hello from FastAPI"}
 
-def extract_text(file_path: str) -> str:
-    if file_path.endswith(".txt"):
-        with open(file_path, "r", encoding="utf-8") as f:
-            return f.read()
-
-    elif file_path.endswith(".pdf"):
-        reader = PdfReader(file_path)
-        text = ""
-        for page in reader.pages:
-            text += page.extract_text() or ""
-        return text
-
-    elif file_path.endswith(".docx"):
-        doc = Document(file_path)
-        return "\n".join([para.text for para in doc.paragraphs])
-
-    return "Unsupported file type for text extraction."
-
-def build_analysis_prompt(document_text: str) -> str:
-    return f"""
-You are a requirements analyst. Read the following document text and respond ONLY with valid JSON, no extra text, no markdown formatting, in exactly this shape:
-
-{{
-  "summary": "a short 2-3 sentence summary of what this document describes",
-  "acceptanceCriteria": ["criterion 1", "criterion 2", "criterion 3"],
-  "apis": [
-    {{"method": "POST", "path": "/example", "description": "what this endpoint does"}}
-  ],
-  "dbTables": [
-    {{"name": "table_name", "fields": "field1, field2, field3"}}
-  ],
-  "tasks": ["task 1", "task 2", "task 3"]
-}}
-
-Base the APIs, DB tables, and tasks on what this document actually implies is needed to build it.
-
-Document text:
-{document_text}
-"""
 
 @app.post("/upload")
-async def upload_file(file: UploadFile):
-    file_path = os.path.join("uploads", file.filename)
+async def upload_file(file: UploadFile, user: dict = Depends(require_role(["developer"]))):
+    # --- 1. Reject unsupported file types cleanly ---
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="No file selected.")
 
+    if not is_allowed_extension(file.filename):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type '{get_extension(file.filename) or 'unknown'}'. "
+                   f"Please upload a .pdf, .docx, or .txt file."
+        )
+
+    # --- 2. Read into memory first so we can check size before writing to disk ---
+    contents = await file.read()
+
+    if len(contents) == 0:
+        raise HTTPException(status_code=400, detail="This file is empty. Please upload a file with content.")
+
+    if len(contents) > MAX_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"File is too large ({len(contents) / 1_000_000:.1f} MB). Max size is "
+                   f"{MAX_FILE_SIZE_BYTES / 1_000_000:.0f} MB."
+        )
+
+    file_path = os.path.join(UPLOAD_DIR, file.filename)
     with open(file_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
+        buffer.write(contents)
 
-    extracted_text = extract_text(file_path)
-
-    model = genai.GenerativeModel("gemini-flash-latest")
-    prompt = build_analysis_prompt(extracted_text)
-    response = model.generate_content(prompt)
-
-    raw_reply = response.text.strip()
-    raw_reply = raw_reply.replace("```json", "").replace("```", "").strip()
-
+    # --- 3. Handle empty/corrupted files gracefully during parsing ---
     try:
-        analysis = json.loads(raw_reply)
-    except json.JSONDecodeError:
-        analysis = {"summary": "Could not parse AI response.", "acceptanceCriteria": []}
+        extracted_text = extract_text(file_path)
+    except UnreadableFileError as e:
+        raise HTTPException(status_code=422, detail=str(e))
+
+    if not extracted_text or not extracted_text.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="No readable text could be found in this file. It may be a scanned/image-only document."
+        )
+
+    # --- 4. Gemini call with a graceful fallback instead of a 500/broken page ---
+    analysis = run_analysis(extracted_text)  # raises HTTPException(503, ...) on AI failure
 
     analyses_collection.insert_one({
         "filename": file.filename,
         "extracted_text": extracted_text,
-        "analysis": analysis
+        "analysis": analysis,
+        "created_at": datetime.now(timezone.utc).isoformat()
     })
 
     return {
@@ -120,8 +101,9 @@ async def upload_file(file: UploadFile):
         "analysis": analysis
     }
 
+
 @app.get("/analyses")
-def get_analyses():
+def get_analyses(user: dict = Depends(require_role(["developer", "manager"]))):
     results = list(analyses_collection.find({}, {"_id": 0}))
     return {"analyses": results}
 
@@ -130,37 +112,3 @@ def test_gemini():
     model = genai.GenerativeModel("gemini-flash-latest")
     response = model.generate_content("Say hello in one short sentence.")
     return {"reply": response.text}
-
-@app.post("/register")
-def register(request: RegisterRequest):
-    existing_user = users_collection.find_one({"email": request.email})
-    if existing_user:
-        return {"error": "Email already registered"}
-
-    hashed_password = pwd_context.hash(request.password)
-
-    users_collection.insert_one({
-        "email": request.email,
-        "password": hashed_password,
-        "role": request.role
-    })
-
-    return {"message": "User registered successfully"}
-
-@app.post("/login")
-def login(request: LoginRequest):
-    user = users_collection.find_one({"email": request.email})
-    if not user:
-        return {"error": "Invalid email or password"}
-
-    if not pwd_context.verify(request.password, user["password"]):
-        return {"error": "Invalid email or password"}
-
-    token_data = {
-        "sub": user["email"],
-        "role": user["role"],
-        "exp": datetime.utcnow() + timedelta(hours=8)
-    }
-    token = jwt.encode(token_data, JWT_SECRET, algorithm=JWT_ALGORITHM)
-
-    return {"access_token": token, "role": user["role"]}

@@ -1,7 +1,6 @@
 function ResultsPanel({ summary, criteria }) {
   return (
     <div className="results-panel">
-
       <div>
         <h3>Summary</h3>
         <p>{summary}</p>
@@ -9,13 +8,16 @@ function ResultsPanel({ summary, criteria }) {
 
       <div>
         <h3>Acceptance Criteria</h3>
-        <ul>
-          {criteria.map((item) => (
-            <li key={item.id}>{item.text}</li>
-          ))}
-        </ul>
+        {!criteria || criteria.length === 0 ? (
+          <p className="empty-state">No acceptance criteria identified.</p>
+        ) : (
+          <ul>
+            {criteria.map((item, i) => (
+              <li key={i}>{typeof item === "string" ? item : item.text}</li>
+            ))}
+          </ul>
+        )}
       </div>
-
     </div>
   );
 }
